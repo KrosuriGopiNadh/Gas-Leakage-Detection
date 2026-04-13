@@ -1,0 +1,267 @@
+// ---------- BLYNK SETTINGS ----------
+#define BLYNK_TEMPLATE_ID "TMPL3kbvnnqdP"   // Blynk template ID
+#define BLYNK_TEMPLATE_NAME "Gas Control"  // Project name
+#define BLYNK_AUTH_TOKEN "3xyRnbzYq4d0zyH8mUk_jfc0dYBVwP3w"  // Auth token
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "HX711.h"
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <ThingSpeak.h>
+#include <BlynkSimpleEsp32.h>
+
+// ---------- PIN DEFINITIONS ----------
+#define DT 4
+#define SCK 5
+#define GAS_SENSOR 34
+#define FLAME_SENSOR 35
+#define BUZZER 26
+#define BUTTON 13
+#define SERVO_PIN 14
+
+int fan = 27;  // optional fan control
+
+// ---------- OBJECTS ----------
+HX711 scale;                    // load cell object
+LiquidCrystal_I2C lcd(0x27,16,2); // LCD display
+Servo myServo;                  // servo motor
+WiFiClient client;
+
+// ---------- WIFI ----------
+const char* ssid = "Gopi";
+const char* password = "Gopi@123";
+
+// ---------- THINGSPEAK ----------
+unsigned long channelID = 3267689;
+const char * writeAPIKey = "TGIDAML7G1D1CRCD";
+
+// ---------- VARIABLES ----------
+int servoPosition = 0;
+
+bool gasDetected = false;       // flag for gas detection
+bool valveClosed = false;       // flag for valve status
+bool lowWeightAlertSent = false;// avoid repeated alerts
+
+unsigned long gasStartTime = 0;
+
+int GAS_LIMIT = 0;              // gas threshold
+
+float calibration_factor = 215.0; // adjust for correct kg
+
+
+// ---------- SETUP ----------
+void setup()
+{
+  Serial.begin(115200);
+
+  // Load cell setup
+  scale.begin(DT,SCK);
+  scale.set_scale(calibration_factor); // apply calibration
+  scale.tare();                        // reset to zero
+
+  // Pin modes
+  pinMode(GAS_SENSOR,INPUT);
+  pinMode(FLAME_SENSOR,INPUT);
+  pinMode(BUZZER,OUTPUT);
+  pinMode(BUTTON,INPUT_PULLUP);
+  pinMode(fan,OUTPUT);
+
+  // Servo setup
+  myServo.attach(SERVO_PIN);
+  myServo.write(0);  // valve open position
+
+  // LCD setup
+  lcd.init();
+  lcd.backlight();
+  lcd.print("WiFi connecting");
+
+  // WiFi connection
+  WiFi.begin(ssid,password);
+  while(WiFi.status()!=WL_CONNECTED)
+  {
+    delay(500);
+  }
+
+  lcd.clear();
+  lcd.print("WiFi OK");
+
+  // Initialize cloud services
+  ThingSpeak.begin(client);
+  Blynk.begin(BLYNK_AUTH_TOKEN,ssid,password);
+
+  Blynk.setProperty(V2,"isDisabled",true); // disable button initially
+
+  // -------- GAS SENSOR CALIBRATION --------
+  lcd.clear();
+  lcd.print("Calibrating");
+
+  int total = 0;
+  for(int i=0;i<20;i++)
+  {
+    total += analogRead(GAS_SENSOR); // read clean air values
+    delay(500);
+  }
+
+  int cleanAirValue = total / 20;
+  GAS_LIMIT = cleanAirValue + 300;   // set threshold
+
+  lcd.clear();
+  lcd.print("Ready");
+  delay(2000);
+}
+
+
+// ---------- LOOP ----------
+void loop()
+{
+  Blynk.run();
+
+  // Read sensors
+  float weight = scale.get_units(10); // weight in kg
+  int gasValue = analogRead(GAS_SENSOR);
+  int flameState = digitalRead(FLAME_SENSOR);
+
+  Serial.print("Weight: ");
+  Serial.println(weight);
+
+  // LCD display
+  lcd.clear();
+  lcd.setCursor(0,0);
+  lcd.print("W:");
+  lcd.print(weight,1);
+  lcd.print("kg");
+
+  lcd.setCursor(0,1);
+  lcd.print("Gas:");
+  lcd.print(gasValue);
+
+  // Send data to Blynk
+  Blynk.virtualWrite(V0,gasValue);
+  Blynk.virtualWrite(V4,weight);
+
+
+  // ---------- LOW WEIGHT ALERT ----------
+  if(weight < 3.0 && !lowWeightAlertSent)   // if gas < 3kg
+  {
+    Blynk.logEvent("gas_empty", "Gas is empty, please book");
+    Serial.println("Low gas alert sent");
+
+    lowWeightAlertSent = true;
+  }
+
+  // Reset alert when cylinder refilled
+  if(weight > 5.0)
+  {
+    lowWeightAlertSent = false;
+  }
+
+
+  // ---------- GAS DETECTION ----------
+  if(gasValue > GAS_LIMIT && !gasDetected)
+  {
+    gasDetected = true;
+    valveClosed = false;
+    gasStartTime = millis();   // start timer
+
+    digitalWrite(BUZZER,HIGH); // alert sound
+
+    Blynk.logEvent("gas_alert", "Gas leakage detected");
+
+    Blynk.setProperty(V3,"isDisabled",false);
+
+    Serial.println("Gas detected");
+  }
+
+
+  // ---------- WAIT 5 SEC ----------
+  if(gasDetected && !valveClosed)
+  {
+    // Manual shutdown
+    if(digitalRead(BUTTON)==LOW)
+    {
+      closeValve();
+    }
+
+    // Auto shutdown after 5 sec
+    if(millis() - gasStartTime > 5000)
+    {
+      closeValve();
+      Serial.println("Auto closed");
+    }
+  }
+
+
+  // ---------- RESET ----------
+  if(gasValue < GAS_LIMIT-50)
+  {
+    gasDetected = false;
+
+    digitalWrite(BUZZER,LOW);
+
+    Blynk.setProperty(V3,"isDisabled",true);
+  }
+
+
+  // ---------- THINGSPEAK ----------
+  ThingSpeak.setField(1,weight);
+  ThingSpeak.setField(2,gasValue);
+  ThingSpeak.setField(3,flameState);
+
+  ThingSpeak.writeFields(channelID,writeAPIKey);
+
+  delay(1000);
+}
+
+
+// ---------- BLYNK BUTTON ----------
+BLYNK_WRITE(V3)
+{
+  int value = param.asInt();
+
+  if(value==1 && gasDetected && !valveClosed)
+  {
+    closeValve();   // remote shutdown
+    Serial.println("Closed from mobile");
+  }
+}
+
+
+// ---------- CLOSE VALVE ----------
+void closeValve()
+{
+  moveServoSlow(45);     // rotate servo
+
+  digitalWrite(BUZZER,LOW);
+
+  valveClosed = true;
+
+  Blynk.setProperty(V3,"isDisabled",true);
+
+  Serial.println("Valve closed");
+}
+
+
+// ---------- SERVO MOVEMENT ----------
+void moveServoSlow(int targetAngle)
+{
+  // Smooth servo rotation
+  if(servoPosition < targetAngle)
+  {
+    for(int pos=servoPosition; pos<=targetAngle; pos++)
+    {
+      myServo.write(pos);
+      delay(5);
+    }
+  }
+  else
+  {
+    for(int pos=servoPosition; pos>=targetAngle; pos--)
+    {
+      myServo.write(pos);
+      delay(5);
+    }
+  }
+
+  servoPosition = targetAngle;
+}
